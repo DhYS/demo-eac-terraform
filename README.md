@@ -10,7 +10,8 @@ own state, and every region is built from the same shared modules.
 .
 ├── modules/
 │   ├── networking/          # VPC, internet gateway, public and private subnets, route tables
-│   └── iam/                 # per-region workload role, region-scoped policy, instance profile
+│   ├── iam/                 # per-region workload role, region-scoped policy, instance profile
+│   └── ecs_fargate/         # ECS Fargate service behind an ALB and an NLB, with security groups, VPC endpoints and private DNS
 ├── envs/
 │   ├── dev/
 │   │   ├── us-east-1/       # root module: provider, backend key dev/us-east-1, module calls
@@ -27,7 +28,7 @@ own state, and every region is built from the same shared modules.
 Each `envs/<env>/<region>/` directory holds `versions.tf`, `backend.tf`,
 `providers.tf`, `variables.tf`, `main.tf`, `outputs.tf` and `tests/*.tftest.hcl`.
 The root pins the AWS provider to the directory's region and calls
-`modules/networking` and `modules/iam` with region-specific inputs. Each
+`modules/networking`, `modules/iam` and `modules/ecs_fargate` with region-specific inputs. Each
 region uses its own VPC CIDR so regions can be peered later without overlap:
 
 | Root | VPC CIDR |
@@ -68,7 +69,7 @@ environment and region a change affects in the pull request diff.
 
 ## Module structure
 
-Both modules follow the standard module structure:
+All modules follow the standard module structure:
 
 ```
 modules/<name>/
@@ -88,9 +89,45 @@ modules/<name>/
   EC2, a read-only policy limited to that region with an
   `aws:RequestedRegion` condition, the attachment, and an instance profile.
   IAM is global, so the region in the name keeps each region's identity separate.
+- `modules/ecs_fargate`: an ECS cluster and one Fargate service (`web`, nginx,
+  256 CPU / 512 MiB) in the private subnets, an internet-facing ALB (HTTP) and
+  NLB (TCP) in the public subnets, both forwarding to the service, security
+  groups for the load balancers, tasks and endpoints, interface VPC endpoints
+  for ECR and CloudWatch Logs (the private subnets have no NAT gateway), and a
+  private Route 53 zone `<env>-<region>.example.internal` with alias records
+  `www` (ALB) and `tcp` (NLB). It is built from public registry modules
+  (`terraform-aws-modules` ecs, alb, security-group, vpc and route53) and the
+  `random` provider, which adds a suffix to unique names. The ECS task and
+  execution roles come from the ECS module, because the `modules/iam` role
+  trusts EC2 and is read-only.
 
 Versions are pinned: `required_version = ">= 1.9.0, < 2.0.0"` and AWS provider
 `~> 6.0`. `.terraform.lock.hcl` files record the exact provider builds.
+
+## Intentionally outdated versions
+
+`modules/ecs_fargate` pins its public registry modules and the `random`
+provider to exact versions, and most of them are intentionally older than the
+latest release. This repository is the demo target for the weekly farm-break
+notification, which scans pinned module and provider versions and reports which
+one needs to be updated from which version to which version (current and
+latest). The mix below gives that scan both major and minor upgrades to report.
+The versions below were read from the Terraform Registry on 2026-12-16.
+
+| Source | Pinned | Latest on registry (2026-12-16) | Upgrade |
+| --- | --- | --- | --- |
+| `terraform-aws-modules/ecs/aws` | 6.12.0 | 7.9.0 | major |
+| `terraform-aws-modules/alb/aws` | 9.17.0 | 10.5.1 | major |
+| `terraform-aws-modules/security-group/aws` | 5.3.1 | 6.0.0 | major |
+| `terraform-aws-modules/vpc/aws` | 5.21.0 | 6.9.0 | major |
+| `terraform-aws-modules/route53/aws` | 6.4.0 | 6.5.1 | minor |
+| `hashicorp/random` | 3.6.3 | 3.9.1 | minor |
+| `hashicorp/aws` | `~> 6.0` (locked 6.75.0) | 6.75.0 | none |
+
+Every pinned version supports Terraform 1.17 and AWS provider 6.x. Upgrading a
+major version can change module inputs (for example security-group 6.0 replaced
+the v5 rule lists), so each upgrade should be planned and reviewed, not applied
+blindly.
 
 ## Add a region
 
@@ -100,7 +137,7 @@ Versions are pinned: `required_version = ">= 1.9.0, < 2.0.0"` and AWS provider
    non-overlapping VPC CIDR in `main.tf`, and the state `key` in `backend.tf`
    to `demo-eac-terraform/prod/eu-west-1/terraform.tfstate`.
 3. Rename the test file under `tests/` and update its expected region, CIDR and role name.
-4. Add the new directory to the `checks`, `plan` and `apply` matrices in
+4. Add the new directory to the `checks`, `plan`, `apply_dev` (dev) and `apply` (prod) matrices in
    `.github/workflows/terraform.yml`.
 5. Run `make check`, commit on a branch, and open a pull request.
 
@@ -120,20 +157,40 @@ and `terraform test`, then the structure tests. The `*.tftest.hcl` files use
 
 ## CI flow
 
-`.github/workflows/terraform.yml` runs on pull requests and on pushes to `main`:
+`.github/workflows/terraform.yml` runs on pull requests into `main` and on pushes
+to `main`, `feature/**` and `fix/**`:
 
-1. **checks**: a matrix over both modules and all four region roots runs
+1. **checks**: a matrix over the three modules and all four region roots runs
    `fmt -check`, `init -backend=false`, `validate` and `terraform test`.
 2. **repo checks**: structure tests and the commit-message format check.
-3. **plan** (pull requests only): a matrix over the region roots runs
-   `terraform init` against the remote state and `terraform plan` per region.
-   If the `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` secrets are absent, the
-   plan is skipped with a notice instead of failing.
-4. **apply** (push to `main` only): a matrix over the region roots runs
-   `terraform apply` per region. Each job uses the GitHub environment
-   `<env>-<region>` (`dev-us-east-1`, `dev-us-west-2`, `prod-us-east-1`,
-   `prod-us-west-2`); add required reviewers to those environments so every
-   apply waits for manual approval. Apply is skipped when the AWS secrets are absent.
+3. **plan** (pull requests into `main`, and pushes to `feature/**` or `fix/**`):
+   a matrix over the region roots runs `terraform init` against the remote state
+   and `terraform plan` per region. If the `AWS_ACCESS_KEY_ID` /
+   `AWS_SECRET_ACCESS_KEY` secrets are absent, the plan is skipped with a notice
+   instead of failing.
+4. **apply_dev** (same events as plan): after every plan job succeeded, the two
+   dev roots `envs/dev/us-east-1` and `envs/dev/us-west-2` run `terraform apply`
+   automatically, without an approval gate, so a feature or fix branch proves the
+   change works in dev. The job depends on `plan` (`needs: plan` and
+   `needs.plan.result == 'success'`), so it does not run when any plan failed.
+   Without AWS credentials it is skipped cleanly. Each dev apply writes its
+   result to the job step summary, with lines `root`, `ref`, `result`
+   (`success`, `failure` or `skipped`) and `detail`, so a notifier can read it.
+   Prod roots are never applied from a branch.
+5. **apply** (push to `main` only, after merge): the prod roots
+   `envs/prod/us-east-1` and `envs/prod/us-west-2` run `terraform apply`. Each
+   job uses the GitHub environment `prod-<region>`; add required reviewers to
+   those environments so every prod apply waits for manual approval. Apply is
+   skipped when the AWS secrets are absent. Dev roots are not applied again on
+   `main`, because they were already applied from the branch.
+
+A push to a `feature/**` or `fix/**` branch and a pull request opened from it
+both trigger the workflow, so the dev apply can run twice for the same commit.
+Pull requests from forks do not receive secrets, so their plan and dev apply are
+skipped.
+
+The plan and apply jobs need the remote state backend, so the placeholder bucket
+and lock table in each `backend.tf` must be replaced before they can succeed.
 
 Prefer short-lived credentials (for example GitHub OIDC with
 `aws-actions/configure-aws-credentials`) over long-lived access keys when you

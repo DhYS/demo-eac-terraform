@@ -27,3 +27,16 @@ module "iam" {
   region      = var.region
   tags        = local.common_tags
 }
+
+module "ecs_fargate" {
+  source = "../../../modules/ecs_fargate"
+
+  name_prefix        = local.name_prefix
+  region             = var.region
+  vpc_id             = module.networking.vpc_id
+  vpc_cidr           = module.networking.vpc_cidr
+  public_subnet_ids  = module.networking.public_subnet_ids
+  private_subnet_ids = module.networking.private_subnet_ids
+  dns_zone_name      = "dev-us-west-2.example.internal"
+  tags               = local.common_tags
+}
