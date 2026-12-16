@@ -23,6 +23,7 @@ jobs:
         dir:
           - modules/networking
           - modules/iam
+          - modules/ecs_fargate
           - envs/dev/us-east-1
           - envs/dev/us-west-2
           - envs/prod/us-east-1

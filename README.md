@@ -10,7 +10,8 @@ own state, and every region is built from the same shared modules.
 .
 ├── modules/
 │   ├── networking/          # VPC, internet gateway, public and private subnets, route tables
-│   └── iam/                 # per-region workload role, region-scoped policy, instance profile
+│   ├── iam/                 # per-region workload role, region-scoped policy, instance profile
+│   └── ecs_fargate/         # ECS Fargate service behind an ALB and an NLB, with security groups, VPC endpoints and private DNS
 ├── envs/
 │   ├── dev/
 │   │   ├── us-east-1/       # root module: provider, backend key dev/us-east-1, module calls
@@ -27,7 +28,7 @@ own state, and every region is built from the same shared modules.
 Each `envs/<env>/<region>/` directory holds `versions.tf`, `backend.tf`,
 `providers.tf`, `variables.tf`, `main.tf`, `outputs.tf` and `tests/*.tftest.hcl`.
 The root pins the AWS provider to the directory's region and calls
-`modules/networking` and `modules/iam` with region-specific inputs. Each
+`modules/networking`, `modules/iam` and `modules/ecs_fargate` with region-specific inputs. Each
 region uses its own VPC CIDR so regions can be peered later without overlap:
 
 | Root | VPC CIDR |
@@ -68,7 +69,7 @@ environment and region a change affects in the pull request diff.
 
 ## Module structure
 
-Both modules follow the standard module structure:
+All modules follow the standard module structure:
 
 ```
 modules/<name>/
@@ -88,9 +89,45 @@ modules/<name>/
   EC2, a read-only policy limited to that region with an
   `aws:RequestedRegion` condition, the attachment, and an instance profile.
   IAM is global, so the region in the name keeps each region's identity separate.
+- `modules/ecs_fargate`: an ECS cluster and one Fargate service (`web`, nginx,
+  256 CPU / 512 MiB) in the private subnets, an internet-facing ALB (HTTP) and
+  NLB (TCP) in the public subnets, both forwarding to the service, security
+  groups for the load balancers, tasks and endpoints, interface VPC endpoints
+  for ECR and CloudWatch Logs (the private subnets have no NAT gateway), and a
+  private Route 53 zone `<env>-<region>.example.internal` with alias records
+  `www` (ALB) and `tcp` (NLB). It is built from public registry modules
+  (`terraform-aws-modules` ecs, alb, security-group, vpc and route53) and the
+  `random` provider, which adds a suffix to unique names. The ECS task and
+  execution roles come from the ECS module, because the `modules/iam` role
+  trusts EC2 and is read-only.
 
 Versions are pinned: `required_version = ">= 1.9.0, < 2.0.0"` and AWS provider
 `~> 6.0`. `.terraform.lock.hcl` files record the exact provider builds.
+
+## Intentionally outdated versions
+
+`modules/ecs_fargate` pins its public registry modules and the `random`
+provider to exact versions, and most of them are intentionally older than the
+latest release. This repository is the demo target for the weekly farm-break
+notification, which scans pinned module and provider versions and reports which
+one needs to be updated from which version to which version (current and
+latest). The mix below gives that scan both major and minor upgrades to report.
+The versions below were read from the Terraform Registry on 2026-12-16.
+
+| Source | Pinned | Latest on registry (2026-12-16) | Upgrade |
+| --- | --- | --- | --- |
+| `terraform-aws-modules/ecs/aws` | 6.12.0 | 7.9.0 | major |
+| `terraform-aws-modules/alb/aws` | 9.17.0 | 10.5.1 | major |
+| `terraform-aws-modules/security-group/aws` | 5.3.1 | 6.0.0 | major |
+| `terraform-aws-modules/vpc/aws` | 5.21.0 | 6.9.0 | major |
+| `terraform-aws-modules/route53/aws` | 6.4.0 | 6.5.1 | minor |
+| `hashicorp/random` | 3.6.3 | 3.9.1 | minor |
+| `hashicorp/aws` | `~> 6.0` (locked 6.75.0) | 6.75.0 | none |
+
+Every pinned version supports Terraform 1.17 and AWS provider 6.x. Upgrading a
+major version can change module inputs (for example security-group 6.0 replaced
+the v5 rule lists), so each upgrade should be planned and reviewed, not applied
+blindly.
 
 ## Add a region
 
