@@ -137,7 +137,7 @@ blindly.
    non-overlapping VPC CIDR in `main.tf`, and the state `key` in `backend.tf`
    to `demo-eac-terraform/prod/eu-west-1/terraform.tfstate`.
 3. Rename the test file under `tests/` and update its expected region, CIDR and role name.
-4. Add the new directory to the `checks`, `plan` and `apply` matrices in
+4. Add the new directory to the `checks`, `plan`, `apply_dev` (dev) and `apply` (prod) matrices in
    `.github/workflows/terraform.yml`.
 5. Run `make check`, commit on a branch, and open a pull request.
 
@@ -157,20 +157,40 @@ and `terraform test`, then the structure tests. The `*.tftest.hcl` files use
 
 ## CI flow
 
-`.github/workflows/terraform.yml` runs on pull requests and on pushes to `main`:
+`.github/workflows/terraform.yml` runs on pull requests into `main` and on pushes
+to `main`, `feature/**` and `fix/**`:
 
-1. **checks**: a matrix over both modules and all four region roots runs
+1. **checks**: a matrix over the three modules and all four region roots runs
    `fmt -check`, `init -backend=false`, `validate` and `terraform test`.
 2. **repo checks**: structure tests and the commit-message format check.
-3. **plan** (pull requests only): a matrix over the region roots runs
-   `terraform init` against the remote state and `terraform plan` per region.
-   If the `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` secrets are absent, the
-   plan is skipped with a notice instead of failing.
-4. **apply** (push to `main` only): a matrix over the region roots runs
-   `terraform apply` per region. Each job uses the GitHub environment
-   `<env>-<region>` (`dev-us-east-1`, `dev-us-west-2`, `prod-us-east-1`,
-   `prod-us-west-2`); add required reviewers to those environments so every
-   apply waits for manual approval. Apply is skipped when the AWS secrets are absent.
+3. **plan** (pull requests into `main`, and pushes to `feature/**` or `fix/**`):
+   a matrix over the region roots runs `terraform init` against the remote state
+   and `terraform plan` per region. If the `AWS_ACCESS_KEY_ID` /
+   `AWS_SECRET_ACCESS_KEY` secrets are absent, the plan is skipped with a notice
+   instead of failing.
+4. **apply_dev** (same events as plan): after every plan job succeeded, the two
+   dev roots `envs/dev/us-east-1` and `envs/dev/us-west-2` run `terraform apply`
+   automatically, without an approval gate, so a feature or fix branch proves the
+   change works in dev. The job depends on `plan` (`needs: plan` and
+   `needs.plan.result == 'success'`), so it does not run when any plan failed.
+   Without AWS credentials it is skipped cleanly. Each dev apply writes its
+   result to the job step summary, with lines `root`, `ref`, `result`
+   (`success`, `failure` or `skipped`) and `detail`, so a notifier can read it.
+   Prod roots are never applied from a branch.
+5. **apply** (push to `main` only, after merge): the prod roots
+   `envs/prod/us-east-1` and `envs/prod/us-west-2` run `terraform apply`. Each
+   job uses the GitHub environment `prod-<region>`; add required reviewers to
+   those environments so every prod apply waits for manual approval. Apply is
+   skipped when the AWS secrets are absent. Dev roots are not applied again on
+   `main`, because they were already applied from the branch.
+
+A push to a `feature/**` or `fix/**` branch and a pull request opened from it
+both trigger the workflow, so the dev apply can run twice for the same commit.
+Pull requests from forks do not receive secrets, so their plan and dev apply are
+skipped.
+
+The plan and apply jobs need the remote state backend, so the placeholder bucket
+and lock table in each `backend.tf` must be replaced before they can succeed.
 
 Prefer short-lived credentials (for example GitHub OIDC with
 `aws-actions/configure-aws-credentials`) over long-lived access keys when you

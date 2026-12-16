@@ -2,8 +2,9 @@ name: terraform
 
 on:
   pull_request:
-  push:
     branches: [main]
+  push:
+    branches: [main, "feature/**", "fix/**"]
 
 permissions:
   contents: read
@@ -69,10 +70,11 @@ jobs:
             python3 tools/check_commit_msg.py /tmp/msg.txt
           done
 
-  # Plan each region on pull requests. Skipped when AWS credentials are absent.
+  # Plan each region on pull requests into main and on pushes to feature/** or
+  # fix/**. Skipped when AWS credentials are absent.
   plan:
     name: plan (${{ matrix.dir }})
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/heads/fix/')))
     runs-on: ubuntu-latest
     needs: checks
     strategy:
@@ -113,8 +115,82 @@ jobs:
         if: steps.creds.outputs.present == 'true'
         run: terraform plan -lock-timeout=5m -out=tfplan
 
-  # Apply each region only after a merge to main, behind a GitHub environment
-  # protection gate (configure required reviewers on each environment).
+  # Apply the dev regions automatically from feature/** or fix/** branches (a
+  # push, or a pull request into main) to prove the change works, only after
+  # every plan succeeded. No environment approval. Skipped cleanly without AWS
+  # credentials. The result goes to the job step summary for notifiers.
+  apply_dev:
+    name: apply dev (${{ matrix.dir }})
+    if: needs.plan.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/heads/fix/'))))
+    runs-on: ubuntu-latest
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        dir:
+          - envs/dev/us-east-1
+          - envs/dev/us-west-2
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Detect AWS credentials
+        id: creds
+        run: |
+          if [ -n "$AWS_ACCESS_KEY_ID" ] && [ -n "$AWS_SECRET_ACCESS_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "AWS credentials are not configured; skipping dev apply for ${{ matrix.dir }}."
+          fi
+      - uses: hashicorp/setup-terraform@v3
+        if: steps.creds.outputs.present == 'true'
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - name: terraform init (remote state)
+        id: init
+        if: steps.creds.outputs.present == 'true'
+        run: terraform init
+      - name: terraform apply
+        id: apply
+        if: steps.creds.outputs.present == 'true'
+        run: terraform apply -auto-approve -lock-timeout=5m
+      - name: Write apply result to step summary
+        if: always()
+        env:
+          CREDS: ${{ steps.creds.outputs.present }}
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+          INIT_OUTCOME: ${{ steps.init.outcome }}
+        run: |
+          if [ "$CREDS" != "true" ]; then
+            result="skipped"
+            detail="AWS credentials are not configured"
+          elif [ "$APPLY_OUTCOME" = "success" ]; then
+            result="success"
+            detail="terraform apply completed"
+          else
+            result="failure"
+            detail="init=$INIT_OUTCOME apply=$APPLY_OUTCOME"
+          fi
+          {
+            echo "### terraform apply dev: ${{ matrix.dir }}"
+            echo ""
+            echo "- root: ${{ matrix.dir }}"
+            echo "- ref: $GITHUB_REF"
+            echo "- result: $result"
+            echo "- detail: $detail"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "terraform apply dev ${{ matrix.dir }}: $result ($detail)"
+
+  # Apply the prod regions only after a merge to main, behind a GitHub
+  # environment protection gate (configure required reviewers on each environment).
+  # Dev regions are applied automatically on feature/** and fix/** by apply_dev.
   apply:
     name: apply (${{ matrix.dir }})
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -125,10 +201,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - dir: envs/dev/us-east-1
-            environment: dev-us-east-1
-          - dir: envs/dev/us-west-2
-            environment: dev-us-west-2
           - dir: envs/prod/us-east-1
             environment: prod-us-east-1
           - dir: envs/prod/us-west-2
