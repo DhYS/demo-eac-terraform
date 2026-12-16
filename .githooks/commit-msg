@@ -1,0 +1,4 @@
+#!/bin/sh
+# Validate the commit message with tools/check_commit_msg.py.
+REPO_ROOT=$(git rev-parse --show-toplevel)
+exec python3 "$REPO_ROOT/tools/check_commit_msg.py" "$1"

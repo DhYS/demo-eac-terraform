@@ -1,0 +1,22 @@
+# <type>(<scope>): <short summary>    # scope is optional; subject <= 72 chars
+# Types: feat, fix, docs, test, refactor, chore, ci
+# Lines starting with # are ignored. Merge and revert commits are exempt.
+
+Summary
+# One or two sentences describing what this commit does.
+
+Changes
+# File-level list (at least one bullet):
+# - path/to/file: what changed
+
+Reasons
+# Why each change is needed:
+# - reason
+
+Tests
+# Command and result:
+# - make check: ...
+
+Knowledge sync
+# What machine-readable knowledge changed, or "none" and why:
+# - knowledge/methods/<slug>.yaml: ...
