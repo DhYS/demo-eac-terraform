@@ -108,6 +108,67 @@ class CiTests(unittest.TestCase):
             self.assertIn(phrase, text, f"README lacks '{phrase}'")
 
 
+
+class DevApplyCiTests(unittest.TestCase):
+    """feature/fix branch pushes and PRs into main plan every root, then apply dev only."""
+
+    wf = ROOT / ".github" / "workflows" / "terraform.yml"
+
+    def jobs(self):
+        import yaml
+        return yaml.safe_load(read(self.wf))
+
+    def test_workflow_runs_on_feature_and_fix_branch_pushes(self):
+        wf = self.jobs()
+        on = wf.get("on", wf.get(True))
+        branches = on["push"]["branches"]
+        for b in ["main", "feature/**", "fix/**"]:
+            self.assertIn(b, branches, f"push trigger lacks {b}")
+        self.assertIn("pull_request", on)
+
+    def test_plan_runs_for_every_root_on_branch_pushes_and_prs(self):
+        plan = self.jobs()["jobs"]["plan"]
+        cond = str(plan.get("if", ""))
+        self.assertIn("pull_request", cond)
+        self.assertIn("refs/heads/feature/", cond)
+        self.assertIn("refs/heads/fix/", cond)
+        self.assertEqual(sorted(plan["strategy"]["matrix"]["dir"]), sorted(str(r.relative_to(ROOT)) for r in region_roots()))
+
+    def test_dev_apply_only_on_dev_roots_after_successful_plan(self):
+        jobs = self.jobs()["jobs"]
+        self.assertIn("apply_dev", jobs, "apply_dev job missing")
+        job = jobs["apply_dev"]
+        needs = job["needs"] if isinstance(job["needs"], list) else [job["needs"]]
+        self.assertIn("plan", needs, "dev apply does not depend on the plan job")
+        cond = str(job.get("if", ""))
+        self.assertNotIn("always()", cond, "dev apply must not run when plan failed")
+        self.assertIn("pull_request", cond)
+        self.assertIn("refs/heads/feature/", cond)
+        self.assertIn("refs/heads/fix/", cond)
+        self.assertNotIn("environment", job, "dev apply on branches must not wait for environment approval")
+        dirs = sorted(job["strategy"]["matrix"]["dir"])
+        self.assertEqual(dirs, ["envs/dev/us-east-1", "envs/dev/us-west-2"])
+        steps = job["steps"]
+        text = "\n".join(str(s) for s in steps)
+        self.assertIn("terraform apply", text)
+        self.assertIn("steps.creds.outputs.present == 'true'", text, "dev apply is not skipped without AWS credentials")
+        self.assertIn("GITHUB_STEP_SUMMARY", text, "dev apply does not write a step summary")
+
+    def test_prod_applies_only_on_push_to_main_with_approval(self):
+        jobs = self.jobs()["jobs"]
+        prod = [j for name, j in jobs.items() if name in ("apply", "apply_prod")]
+        self.assertTrue(prod, "main apply job missing")
+        job = prod[0]
+        self.assertEqual(str(job.get("if", "")).strip(), "github.event_name == 'push' && github.ref == 'refs/heads/main'")
+        self.assertIn("environment", job)
+        dirs = sorted(m["dir"] for m in job["strategy"]["matrix"]["include"])
+        self.assertEqual(dirs, ["envs/prod/us-east-1", "envs/prod/us-west-2"], "main apply must cover prod roots only")
+
+    def test_readme_describes_dev_apply_on_branches(self):
+        text = read(ROOT / "README.md").lower()
+        for phrase in ["feature/**", "fix/**", "apply_dev", "step summary"]:
+            self.assertIn(phrase, text, f"README lacks '{phrase}'")
+
 if __name__ == "__main__":
     unittest.main()
 
