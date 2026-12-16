@@ -1,0 +1,46 @@
+id: method.per-region-state-by-directory
+name: Per-region state isolation by directory
+purpose: Keep each environment-region deployment independently planned, locked and rolled back
+  by giving every envs/<env>/<region> root module its own backend configuration and state key,
+  while sharing logic through standard modules.
+areas:
+  - infrastructure-as-code
+  - multi-region-deployment
+tags:
+  domain:
+    - terraform
+    - environment-as-code
+    - state-management
+  structural:
+    - partition-by-directory
+    - isolated-state-per-unit
+    - shared-module-thin-roots
+preconditions:
+  - The deployment spans more than one region or environment.
+  - A remote backend that supports locking is available.
+specs:
+  - if: environments or regions must not share state or credentials
+    then: use one root module directory per environment and region, each with its own backend
+      block and state key, instead of CLI workspaces
+  - if: several regions need the same resources
+    then: put the resources in shared modules with the standard module structure and keep each
+      region root a thin caller with region-specific inputs
+  - if: checks must run without cloud credentials
+    then: run init -backend=false, validate and terraform test with mock_provider and command = plan
+  - if: a change is applied by CI
+    then: plan per region on pull requests and apply per region only after merge, behind a manual
+      approval gate for that region
+invariants:
+  - Every region state key is unique and contains its environment and region.
+  - A region root never reads another region's state.
+  - Region roots do not use terraform.workspace to select an environment or region.
+source:
+  project: demo-eac-terraform
+  change: pending
+  date: '2026-12-16'
+  author: GorkInfraBot
+links:
+  analogous_to:
+    - id: pattern.bulkhead-isolation
+      note: Each region is a bulkhead; a failure in one state file does not spread to the others.
+status: draft
