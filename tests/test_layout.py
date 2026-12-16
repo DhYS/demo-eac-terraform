@@ -108,5 +108,139 @@ class CiTests(unittest.TestCase):
             self.assertIn(phrase, text, f"README lacks '{phrase}'")
 
 
+
+class DevApplyCiTests(unittest.TestCase):
+    """feature/fix branch pushes and PRs into main plan every root, then apply dev only."""
+
+    wf = ROOT / ".github" / "workflows" / "terraform.yml"
+
+    def jobs(self):
+        import yaml
+        return yaml.safe_load(read(self.wf))
+
+    def test_workflow_runs_on_feature_and_fix_branch_pushes(self):
+        wf = self.jobs()
+        on = wf.get("on", wf.get(True))
+        branches = on["push"]["branches"]
+        for b in ["main", "feature/**", "fix/**"]:
+            self.assertIn(b, branches, f"push trigger lacks {b}")
+        self.assertIn("pull_request", on)
+
+    def test_plan_runs_for_every_root_on_branch_pushes_and_prs(self):
+        plan = self.jobs()["jobs"]["plan"]
+        cond = str(plan.get("if", ""))
+        self.assertIn("pull_request", cond)
+        self.assertIn("refs/heads/feature/", cond)
+        self.assertIn("refs/heads/fix/", cond)
+        self.assertEqual(sorted(plan["strategy"]["matrix"]["dir"]), sorted(str(r.relative_to(ROOT)) for r in region_roots()))
+
+    def test_dev_apply_only_on_dev_roots_after_successful_plan(self):
+        jobs = self.jobs()["jobs"]
+        self.assertIn("apply_dev", jobs, "apply_dev job missing")
+        job = jobs["apply_dev"]
+        needs = job["needs"] if isinstance(job["needs"], list) else [job["needs"]]
+        self.assertIn("plan", needs, "dev apply does not depend on the plan job")
+        cond = str(job.get("if", ""))
+        self.assertNotIn("always()", cond, "dev apply must not run when plan failed")
+        self.assertIn("pull_request", cond)
+        self.assertIn("refs/heads/feature/", cond)
+        self.assertIn("refs/heads/fix/", cond)
+        self.assertNotIn("environment", job, "dev apply on branches must not wait for environment approval")
+        dirs = sorted(job["strategy"]["matrix"]["dir"])
+        self.assertEqual(dirs, ["envs/dev/us-east-1", "envs/dev/us-west-2"])
+        steps = job["steps"]
+        text = "\n".join(str(s) for s in steps)
+        self.assertIn("terraform apply", text)
+        self.assertIn("steps.creds.outputs.present == 'true'", text, "dev apply is not skipped without AWS credentials")
+        self.assertIn("GITHUB_STEP_SUMMARY", text, "dev apply does not write a step summary")
+
+    def test_prod_applies_only_on_push_to_main_with_approval(self):
+        jobs = self.jobs()["jobs"]
+        prod = [j for name, j in jobs.items() if name in ("apply", "apply_prod")]
+        self.assertTrue(prod, "main apply job missing")
+        job = prod[0]
+        self.assertEqual(str(job.get("if", "")).strip(), "github.event_name == 'push' && github.ref == 'refs/heads/main'")
+        self.assertIn("environment", job)
+        dirs = sorted(m["dir"] for m in job["strategy"]["matrix"]["include"])
+        self.assertEqual(dirs, ["envs/prod/us-east-1", "envs/prod/us-west-2"], "main apply must cover prod roots only")
+
+    def test_readme_describes_dev_apply_on_branches(self):
+        text = read(ROOT / "README.md").lower()
+        for phrase in ["feature/**", "fix/**", "apply_dev", "step summary"]:
+            self.assertIn(phrase, text, f"README lacks '{phrase}'")
+
 if __name__ == "__main__":
     unittest.main()
+
+
+ECS_MODULE = ROOT / "modules" / "ecs_fargate"
+# Public registry modules (and the random provider) used by modules/ecs_fargate.
+# Versions are pinned exactly and deliberately kept behind the latest release so
+# the weekly farm-break module-version scan has upgrades to report.
+REGISTRY_MODULES = [
+    "terraform-aws-modules/ecs/aws",
+    "terraform-aws-modules/alb/aws",
+    "terraform-aws-modules/security-group/aws",
+    "terraform-aws-modules/vpc/aws",
+    "terraform-aws-modules/route53/aws",
+]
+
+
+def module_calls(text):
+    """Return {source: version} for every module block that has a version argument."""
+    found = {}
+    for block in re.finditer(r'module\s+"[^"]+"\s*\{(.*?)\n\}', text, re.S):
+        body = block.group(1)
+        src = re.search(r'source\s*=\s*"([^"]+)"', body)
+        ver = re.search(r'version\s*=\s*"([^"]+)"', body)
+        if src and ver:
+            found.setdefault(src.group(1), set()).add(ver.group(1))
+    return found
+
+
+class EcsFargateTests(unittest.TestCase):
+    def ecs_text(self):
+        return "\n".join(read(p) for p in ECS_MODULE.glob("*.tf"))
+
+    def test_ecs_fargate_module_follows_standard_structure(self):
+        for f in STANDARD_MODULE_FILES:
+            self.assertTrue((ECS_MODULE / f).is_file(), f"modules/ecs_fargate/{f} missing")
+        self.assertTrue(list((ECS_MODULE / "tests").glob("*.tftest.hcl")), "modules/ecs_fargate has no *.tftest.hcl")
+
+    def test_every_region_root_calls_ecs_fargate(self):
+        for r in region_roots():
+            text = "\n".join(read(p) for p in r.glob("*.tf"))
+            self.assertIn("modules/ecs_fargate", text, f"{r.relative_to(ROOT)} does not use modules/ecs_fargate")
+            self.assertIn("module.networking.private_subnet_ids", text, f"{r.relative_to(ROOT)} does not pass private subnets to ECS")
+
+    def test_ecs_fargate_uses_public_registry_modules_and_random(self):
+        text = self.ecs_text()
+        calls = module_calls(text)
+        for src in REGISTRY_MODULES:
+            self.assertTrue(any(s == src or s.startswith(src + "//") for s in calls), f"modules/ecs_fargate does not call {src}")
+        self.assertRegex(text, r'resource\s+"random_(id|pet|string)"', "modules/ecs_fargate does not use the random provider")
+        self.assertRegex(text, r'random\s*=\s*\{[^}]*source\s*=\s*"hashicorp/random"', "random provider not declared")
+
+    def test_alb_and_nlb_are_both_created(self):
+        text = self.ecs_text()
+        self.assertRegex(text, r'load_balancer_type\s*=\s*"network"', "no NLB (load_balancer_type = network)")
+        alb_calls = len(re.findall(r'source\s*=\s*"terraform-aws-modules/alb/aws"', text))
+        self.assertGreaterEqual(alb_calls, 2, "expected one ALB and one NLB call of terraform-aws-modules/alb/aws")
+
+    def test_registry_modules_and_random_are_exactly_pinned(self):
+        calls = module_calls(self.ecs_text())
+        for src, versions in calls.items():
+            for v in versions:
+                self.assertRegex(v, r"^\d+\.\d+\.\d+$", f"{src} version {v!r} is not an exact pin")
+        text = self.ecs_text()
+        m = re.search(r'random\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"', text, re.S)
+        self.assertIsNotNone(m, "random provider version missing")
+        self.assertRegex(m.group(1), r"^\d+\.\d+\.\d+$", "random provider is not exactly pinned")
+
+    def test_workflow_checks_ecs_fargate_module(self):
+        self.assertIn("modules/ecs_fargate", read(CiTests.wf))
+
+    def test_readme_documents_intentionally_old_versions(self):
+        text = read(ROOT / "README.md").lower()
+        for phrase in ["ecs fargate", "modules/ecs_fargate", "farm-break", "intentionally"]:
+            self.assertIn(phrase, text, f"README lacks '{phrase}'")
