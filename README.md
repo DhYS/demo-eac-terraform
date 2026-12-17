@@ -104,30 +104,44 @@ modules/<name>/
 Versions are pinned: `required_version = ">= 1.9.0, < 2.0.0"` and AWS provider
 `~> 6.0`. `.terraform.lock.hcl` files record the exact provider builds.
 
-## Intentionally outdated versions
+## Pinned module and provider versions
 
 `modules/ecs_fargate` pins its public registry modules and the `random`
-provider to exact versions, and most of them are intentionally older than the
-latest release. This repository is the demo target for the weekly farm-break
-notification, which scans pinned module and provider versions and reports which
-one needs to be updated from which version to which version (current and
-latest). The mix below gives that scan both major and minor upgrades to report.
-The versions below were read from the Terraform Registry on 2026-12-16.
+provider to exact versions. This repository is the demo target for the weekly
+farm-break notification, which scans pinned module and provider versions and
+reports which one needs to be updated from which version to which version
+(current and latest). The versions were originally pinned behind the latest
+release (intentionally, so the scan had upgrades to report) and were upgraded
+to the latest registry releases by the farm-break run on 2026-12-17.
 
-| Source | Pinned | Latest on registry (2026-12-16) | Upgrade |
+| Source | Pinned | Previous pin | Upgrade |
 | --- | --- | --- | --- |
-| `terraform-aws-modules/ecs/aws` | 6.12.0 | 7.9.0 | major |
-| `terraform-aws-modules/alb/aws` | 9.17.0 | 10.5.1 | major |
-| `terraform-aws-modules/security-group/aws` | 5.3.1 | 6.0.0 | major |
-| `terraform-aws-modules/vpc/aws` | 5.21.0 | 6.9.0 | major |
-| `terraform-aws-modules/route53/aws` | 6.4.0 | 6.5.1 | minor |
-| `hashicorp/random` | 3.6.3 | 3.9.1 | minor |
+| `terraform-aws-modules/ecs/aws` | 7.9.0 | 6.12.0 | major |
+| `terraform-aws-modules/alb/aws` | 10.5.1 | 9.17.0 | major |
+| `terraform-aws-modules/security-group/aws` | 6.0.0 | 5.3.1 | major |
+| `terraform-aws-modules/vpc/aws` | 6.9.0 | 5.21.0 | major |
+| `terraform-aws-modules/route53/aws` | 6.5.1 | 6.4.0 | minor |
+| `hashicorp/random` | 3.9.1 | 3.6.3 | minor |
 | `hashicorp/aws` | `~> 6.0` (locked 6.75.0) | 6.75.0 | none |
 
-Every pinned version supports Terraform 1.17 and AWS provider 6.x. Upgrading a
-major version can change module inputs (for example security-group 6.0 replaced
-the v5 rule lists), so each upgrade should be planned and reviewed, not applied
-blindly.
+ECS 7.x also pulls in `hashicorp/time` (locked 0.14.2), recorded in every
+`.terraform.lock.hcl`.
+
+Upgrade notes:
+
+- security-group 6.0 replaced the v5 rule lists (`ingress_with_cidr_blocks`,
+  `ingress_with_source_security_group_id`, named rules such as `http-80-tcp` and
+  `all-all`) with structured `ingress_rules` / `egress_rules` maps and renamed
+  `security_group_id` to `id`. The same rules are declared explicitly (the v5
+  `all-all` egress becomes one IPv4 and one IPv6 rule) and the `Name` tag, no
+  longer added by the module, is set explicitly.
+- alb 10.0, ecs 7.0 and vpc 6.0 need no input changes for this stack (Fargate
+  launch type, no capacity provider strategy). ECS 7 names its IAM roles with
+  `-task-exec` / `-tasks` suffixes; nothing has been applied yet, so no role is recreated.
+
+Every pinned version supports Terraform 1.17 and AWS provider 6.x. A major
+upgrade can change module inputs, so each upgrade should be planned and
+reviewed, not applied blindly.
 
 ## Add a region
 

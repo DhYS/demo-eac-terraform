@@ -39,19 +39,19 @@ region-scoped read access, so it does not fit ECS tasks.
 
 ## Versions
 
-The registry modules and the random provider are pinned exactly, and most are
-deliberately older than the latest release. They are the demo target for the
-weekly farm-break module-version scan. See the root README, section
-"Intentionally outdated versions".
+The registry modules and the random provider are pinned exactly. They are the
+demo target for the weekly farm-break module-version scan and were upgraded to
+the latest registry releases on 2026-12-17. See the root README, section
+"Pinned module and provider versions".
 
 | Source | Pinned |
 | --- | --- |
-| `terraform-aws-modules/ecs/aws` | 6.12.0 |
-| `terraform-aws-modules/alb/aws` | 9.17.0 |
-| `terraform-aws-modules/security-group/aws` | 5.3.1 |
-| `terraform-aws-modules/vpc/aws` | 5.21.0 |
-| `terraform-aws-modules/route53/aws` | 6.4.0 |
-| `hashicorp/random` | 3.6.3 |
+| `terraform-aws-modules/ecs/aws` | 7.9.0 |
+| `terraform-aws-modules/alb/aws` | 10.5.1 |
+| `terraform-aws-modules/security-group/aws` | 6.0.0 |
+| `terraform-aws-modules/vpc/aws` | 6.9.0 |
+| `terraform-aws-modules/route53/aws` | 6.5.1 |
+| `hashicorp/random` | 3.9.1 |
 
 ## Inputs
 

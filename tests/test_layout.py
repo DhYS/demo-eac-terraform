@@ -175,8 +175,8 @@ if __name__ == "__main__":
 
 ECS_MODULE = ROOT / "modules" / "ecs_fargate"
 # Public registry modules (and the random provider) used by modules/ecs_fargate.
-# Versions are pinned exactly and deliberately kept behind the latest release so
-# the weekly farm-break module-version scan has upgrades to report.
+# Versions are pinned exactly; the weekly farm-break module-version scan reports
+# newer releases (README, "Pinned module and provider versions").
 REGISTRY_MODULES = [
     "terraform-aws-modules/ecs/aws",
     "terraform-aws-modules/alb/aws",
@@ -240,7 +240,66 @@ class EcsFargateTests(unittest.TestCase):
     def test_workflow_checks_ecs_fargate_module(self):
         self.assertIn("modules/ecs_fargate", read(CiTests.wf))
 
-    def test_readme_documents_intentionally_old_versions(self):
+    def test_readme_documents_pinned_versions(self):
         text = read(ROOT / "README.md").lower()
-        for phrase in ["ecs fargate", "modules/ecs_fargate", "farm-break", "intentionally"]:
+        for phrase in ["ecs fargate", "modules/ecs_fargate", "farm-break", "pinned module and provider versions"]:
             self.assertIn(phrase, text, f"README lacks '{phrase}'")
+
+
+
+# Upgrade targets applied by the 2026-12-17 farm-break run: the latest stable
+# releases reported by gork_dev_infra tools/check_tf_versions.py on 2026-12-17.
+UPGRADE_TARGETS = {
+    "terraform-aws-modules/ecs/aws": "7.9.0",
+    "terraform-aws-modules/alb/aws": "10.5.1",
+    "terraform-aws-modules/security-group/aws": "6.0.0",
+    "terraform-aws-modules/vpc/aws": "6.9.0",
+    "terraform-aws-modules/route53/aws": "6.5.1",
+    "hashicorp/random": "3.9.1",
+}
+
+
+def vtuple(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def base_source(src):
+    return src.split("//", 1)[0]
+
+
+class VersionUpgradeTests(unittest.TestCase):
+    def ecs_text(self):
+        return "\n".join(read(p) for p in ECS_MODULE.glob("*.tf"))
+
+    def pinned(self):
+        """{base source: set of pinned versions} for registry modules and the random provider."""
+        found = {}
+        for src, versions in module_calls(self.ecs_text()).items():
+            found.setdefault(base_source(src), set()).update(versions)
+        m = re.search(r'random\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"', self.ecs_text(), re.S)
+        if m:
+            found.setdefault("hashicorp/random", set()).add(m.group(1))
+        return found
+
+    def test_registry_pins_meet_upgrade_targets(self):
+        pinned = self.pinned()
+        for src, target in UPGRADE_TARGETS.items():
+            self.assertIn(src, pinned, f"{src} is not pinned in modules/ecs_fargate")
+            for v in pinned[src]:
+                self.assertGreaterEqual(vtuple(v), vtuple(target), f"{src} pinned at {v}, expected >= {target}")
+
+    def test_lock_files_record_random_upgrade(self):
+        for lock in [ECS_MODULE / ".terraform.lock.hcl"] + [r / ".terraform.lock.hcl" for r in region_roots()]:
+            text = read(lock)
+            m = re.search(r'provider "registry.terraform.io/hashicorp/random" \{\s*version\s*=\s*"([^"]+)"', text)
+            self.assertIsNotNone(m, f"{lock.relative_to(ROOT)} does not lock hashicorp/random")
+            self.assertGreaterEqual(vtuple(m.group(1)), vtuple(UPGRADE_TARGETS["hashicorp/random"]), f"{lock.relative_to(ROOT)} locks random {m.group(1)}")
+
+    def test_readme_version_tables_match_pins(self):
+        pinned = self.pinned()
+        for doc in [ROOT / "README.md", ECS_MODULE / "README.md"]:
+            text = read(doc)
+            for src, versions in pinned.items():
+                (v,) = versions
+                self.assertRegex(text, r"\|\s*`" + re.escape(src) + r"`\s*\|\s*" + re.escape(v) + r"\s*\|",
+                                 f"{doc.relative_to(ROOT)} does not list {src} pinned at {v}")

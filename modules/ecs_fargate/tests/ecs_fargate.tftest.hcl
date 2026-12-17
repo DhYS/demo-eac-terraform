@@ -79,12 +79,12 @@ run "security_groups_limit_traffic" {
   command = plan
 
   assert {
-    condition     = module.alb_sg.security_group_name == "demo-dev-us-east-1-alb-${output.name_suffix}"
+    condition     = module.alb_sg.name == "demo-dev-us-east-1-alb-${output.name_suffix}"
     error_message = "ALB security group name does not include the random suffix."
   }
 
   assert {
-    condition     = module.service_sg.security_group_name == "demo-dev-us-east-1-svc-${output.name_suffix}"
+    condition     = module.service_sg.name == "demo-dev-us-east-1-svc-${output.name_suffix}"
     error_message = "Service security group name does not include the random suffix."
   }
 }
