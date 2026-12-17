@@ -6,8 +6,8 @@
 #   - terraform-aws-modules/route53/aws         private hosted zone and alias records
 #   - hashicorp/random                          random_id suffix for globally unique names
 #
-# Several of these are pinned to deliberately older releases; see README.md
-# ("Intentionally outdated versions").
+# All of these are pinned exactly; see README.md ("Pinned module and provider
+# versions"). Upgraded to the latest registry releases on 2026-12-17.
 
 locals {
   dns_zone_name = coalesce(var.dns_zone_name, "${var.name_prefix}.example.internal")
@@ -30,111 +30,143 @@ resource "random_id" "suffix" {
 
 module "alb_sg" {
   source  = "terraform-aws-modules/security-group/aws"
-  version = "5.3.1"
+  version = "6.0.0"
 
   name            = "${var.name_prefix}-alb-${random_id.suffix.hex}"
   use_name_prefix = false
   description     = "HTTP from the internet to the ALB"
   vpc_id          = var.vpc_id
 
-  ingress_with_cidr_blocks = [
-    {
-      rule        = "http-80-tcp"
-      cidr_blocks = "0.0.0.0/0"
-    },
-  ]
-  egress_with_cidr_blocks = [
-    {
+  ingress_rules = {
+    http = {
+      from_port   = 80
+      to_port     = 80
+      ip_protocol = "tcp"
+      description = "HTTP"
+      cidr_ipv4   = "0.0.0.0/0"
+    }
+  }
+  egress_rules = {
+    tasks = {
       from_port   = var.container_port
       to_port     = var.container_port
-      protocol    = "tcp"
+      ip_protocol = "tcp"
       description = "To the Fargate tasks"
-      cidr_blocks = var.vpc_cidr
-    },
-  ]
+      cidr_ipv4   = var.vpc_cidr
+    }
+  }
 
-  tags = var.tags
+  # security-group v6 no longer adds the Name tag implicitly; keep the v5 tag.
+  tags = merge(var.tags, { Name = "${var.name_prefix}-alb-${random_id.suffix.hex}" })
 }
 
 module "nlb_sg" {
   source  = "terraform-aws-modules/security-group/aws"
-  version = "5.3.1"
+  version = "6.0.0"
 
   name            = "${var.name_prefix}-nlb-${random_id.suffix.hex}"
   use_name_prefix = false
   description     = "TCP from the internet to the NLB"
   vpc_id          = var.vpc_id
 
-  ingress_with_cidr_blocks = [
-    {
-      rule        = "http-80-tcp"
-      cidr_blocks = "0.0.0.0/0"
-    },
-  ]
-  egress_with_cidr_blocks = [
-    {
+  ingress_rules = {
+    http = {
+      from_port   = 80
+      to_port     = 80
+      ip_protocol = "tcp"
+      description = "HTTP"
+      cidr_ipv4   = "0.0.0.0/0"
+    }
+  }
+  egress_rules = {
+    tasks = {
       from_port   = var.container_port
       to_port     = var.container_port
-      protocol    = "tcp"
+      ip_protocol = "tcp"
       description = "To the Fargate tasks"
-      cidr_blocks = var.vpc_cidr
-    },
-  ]
+      cidr_ipv4   = var.vpc_cidr
+    }
+  }
 
-  tags = var.tags
+  tags = merge(var.tags, { Name = "${var.name_prefix}-nlb-${random_id.suffix.hex}" })
 }
 
 module "service_sg" {
   source  = "terraform-aws-modules/security-group/aws"
-  version = "5.3.1"
+  version = "6.0.0"
 
   name            = "${var.name_prefix}-svc-${random_id.suffix.hex}"
   use_name_prefix = false
   description     = "Fargate tasks: traffic only from the ALB and NLB"
   vpc_id          = var.vpc_id
 
-  ingress_with_source_security_group_id = [
-    {
-      from_port                = var.container_port
-      to_port                  = var.container_port
-      protocol                 = "tcp"
-      description              = "From the ALB"
-      source_security_group_id = module.alb_sg.security_group_id
-    },
-  ]
-  # NLB traffic keeps the client address, so allow the container port from anywhere.
-  ingress_with_cidr_blocks = [
-    {
+  ingress_rules = {
+    alb = {
+      from_port                    = var.container_port
+      to_port                      = var.container_port
+      ip_protocol                  = "tcp"
+      description                  = "From the ALB"
+      referenced_security_group_id = module.alb_sg.id
+    }
+    # NLB traffic keeps the client address, so allow the container port from anywhere.
+    nlb_clients = {
       from_port   = var.container_port
       to_port     = var.container_port
-      protocol    = "tcp"
+      ip_protocol = "tcp"
       description = "From NLB clients"
-      cidr_blocks = "0.0.0.0/0"
-    },
-  ]
-  egress_rules = ["all-all"]
+      cidr_ipv4   = "0.0.0.0/0"
+    }
+  }
+  # v5 "all-all" egress opened IPv4 and IPv6; v6 needs one rule per source.
+  egress_rules = {
+    all_ipv4 = {
+      ip_protocol = "-1"
+      description = "All protocols"
+      cidr_ipv4   = "0.0.0.0/0"
+    }
+    all_ipv6 = {
+      ip_protocol = "-1"
+      description = "All protocols"
+      cidr_ipv6   = "::/0"
+    }
+  }
 
-  tags = var.tags
+  tags = merge(var.tags, { Name = "${var.name_prefix}-svc-${random_id.suffix.hex}" })
 }
 
 module "endpoints_sg" {
   source  = "terraform-aws-modules/security-group/aws"
-  version = "5.3.1"
+  version = "6.0.0"
 
   name            = "${var.name_prefix}-vpce-${random_id.suffix.hex}"
   use_name_prefix = false
   description     = "Interface VPC endpoints: HTTPS from inside the VPC"
   vpc_id          = var.vpc_id
 
-  ingress_with_cidr_blocks = [
-    {
-      rule        = "https-443-tcp"
-      cidr_blocks = var.vpc_cidr
-    },
-  ]
-  egress_rules = ["all-all"]
+  ingress_rules = {
+    https = {
+      from_port   = 443
+      to_port     = 443
+      ip_protocol = "tcp"
+      description = "HTTPS"
+      cidr_ipv4   = var.vpc_cidr
+    }
+  }
+  # v5 "all-all" egress opened IPv4 and IPv6; v6 needs one rule per source.
+  egress_rules = {
+    all_ipv4 = {
+      ip_protocol = "-1"
+      description = "All protocols"
+      cidr_ipv4   = "0.0.0.0/0"
+    }
+    all_ipv6 = {
+      ip_protocol = "-1"
+      description = "All protocols"
+      cidr_ipv6   = "::/0"
+    }
+  }
 
-  tags = var.tags
+  tags = merge(var.tags, { Name = "${var.name_prefix}-vpce-${random_id.suffix.hex}" })
 }
 
 ################################################################################
@@ -143,11 +175,11 @@ module "endpoints_sg" {
 
 module "vpc_endpoints" {
   source  = "terraform-aws-modules/vpc/aws//modules/vpc-endpoints"
-  version = "5.21.0"
+  version = "6.9.0"
 
   vpc_id             = var.vpc_id
   subnet_ids         = var.private_subnet_ids
-  security_group_ids = [module.endpoints_sg.security_group_id]
+  security_group_ids = [module.endpoints_sg.id]
 
   endpoints = {
     ecr_api = {
@@ -179,7 +211,7 @@ module "vpc_endpoints" {
 
 module "alb" {
   source  = "terraform-aws-modules/alb/aws"
-  version = "9.17.0"
+  version = "10.5.1"
 
   name_prefix        = "alb-"
   load_balancer_type = "application"
@@ -187,7 +219,7 @@ module "alb" {
   subnets            = var.public_subnet_ids
 
   create_security_group = false
-  security_groups       = [module.alb_sg.security_group_id]
+  security_groups       = [module.alb_sg.id]
 
   listeners = {
     http = {
@@ -218,7 +250,7 @@ module "alb" {
 
 module "nlb" {
   source  = "terraform-aws-modules/alb/aws"
-  version = "9.17.0"
+  version = "10.5.1"
 
   name_prefix        = "nlb-"
   load_balancer_type = "network"
@@ -226,7 +258,7 @@ module "nlb" {
   subnets            = var.public_subnet_ids
 
   create_security_group = false
-  security_groups       = [module.nlb_sg.security_group_id]
+  security_groups       = [module.nlb_sg.id]
 
   listeners = {
     tcp = {
@@ -257,7 +289,7 @@ module "nlb" {
 
 module "ecs" {
   source  = "terraform-aws-modules/ecs/aws"
-  version = "6.12.0"
+  version = "7.9.0"
 
   cluster_name = local.name
 
@@ -272,7 +304,7 @@ module "ecs" {
       subnet_ids            = var.private_subnet_ids
       assign_public_ip      = false
       create_security_group = false
-      security_group_ids    = [module.service_sg.security_group_id]
+      security_group_ids    = [module.service_sg.id]
 
       load_balancer = {
         alb = {
@@ -312,7 +344,7 @@ module "ecs" {
 
 module "dns" {
   source  = "terraform-aws-modules/route53/aws"
-  version = "6.4.0"
+  version = "6.5.1"
 
   name = local.dns_zone_name
   vpc = {

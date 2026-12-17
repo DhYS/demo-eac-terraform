@@ -6,11 +6,11 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 6.0"
     }
-    # Exact pin, deliberately older than the latest 3.x release so the weekly
-    # farm-break module-version scan reports it (see README).
+    # Exact pin; the weekly farm-break module-version scan reports newer
+    # releases (see README, "Pinned module and provider versions").
     random = {
       source  = "hashicorp/random"
-      version = "3.6.3"
+      version = "3.9.1"
     }
   }
 }
