@@ -1,10 +1,17 @@
 name: terraform
 
+# Pull requests into main: checks, plan (saved tfplan per root), dev apply of the
+# saved plan behind the destroy guard. Pushes to main (after merge): checks, then
+# apply dev (heals dev back to main) and prod (behind prod-* approval gates).
+# Branch pushes no longer trigger the workflow, so a pull request never causes a
+# second dev apply of the same commit.
 on:
   pull_request:
     branches: [main]
+    # labeled/unlabeled: adding or removing the allow-dev-destroy label re-runs the guard.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
-    branches: [main, "feature/**", "fix/**"]
+    branches: [main]
 
 permissions:
   contents: read
@@ -70,39 +77,65 @@ jobs:
             python3 tools/check_commit_msg.py /tmp/msg.txt
           done
 
-  # Plan each region on pull requests into main and on pushes to feature/** or
-  # fix/**. Skipped when AWS credentials are absent.
+  # Plan each region on pull requests into main. Saves tfplan, counts
+  # add/change/destroy, and uploads the dev plans for apply_dev. AWS access is
+  # GitHub OIDC: dev roots assume AWS_DEV_ROLE_ARN, prod roots AWS_PROD_ROLE_ARN
+  # (repository secret, or repository variable). Skipped cleanly when the role
+  # ARN is not configured.
   plan:
     name: plan (${{ matrix.dir }})
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/heads/fix/')))
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     needs: checks
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: terraform-${{ matrix.dir }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
-        dir:
-          - envs/dev/us-east-1
-          - envs/dev/us-west-2
-          - envs/prod/us-east-1
-          - envs/prod/us-west-2
+        include:
+          - dir: envs/dev/us-east-1
+            slug: dev-us-east-1
+            aws_region: us-east-1
+          - dir: envs/dev/us-west-2
+            slug: dev-us-west-2
+            aws_region: us-west-2
+          - dir: envs/prod/us-east-1
+            slug: prod-us-east-1
+            aws_region: us-east-1
+          - dir: envs/prod/us-west-2
+            slug: prod-us-west-2
+            aws_region: us-west-2
     env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+      AWS_DEV_ROLE_ARN: ${{ secrets.AWS_DEV_ROLE_ARN || vars.AWS_DEV_ROLE_ARN }}
+      AWS_PROD_ROLE_ARN: ${{ secrets.AWS_PROD_ROLE_ARN || vars.AWS_PROD_ROLE_ARN }}
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
       - uses: actions/checkout@v4
-      - name: Detect AWS credentials
+      - name: Detect AWS role
         id: creds
         run: |
-          if [ -n "$AWS_ACCESS_KEY_ID" ] && [ -n "$AWS_SECRET_ACCESS_KEY" ]; then
+          ROLE_ARN="$AWS_PROD_ROLE_ARN"
+          if [[ "${{ matrix.dir }}" == envs/dev/* ]]; then ROLE_ARN="$AWS_DEV_ROLE_ARN"; fi
+          if [ -n "$ROLE_ARN" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "role_arn=$ROLE_ARN" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "AWS credentials are not configured; skipping plan for ${{ matrix.dir }}."
+            echo "AWS role ARN for ${{ matrix.dir }} is not configured; skipping plan for ${{ matrix.dir }}."
+            echo "skipped: AWS role ARN not configured (${{ matrix.dir }})" >> "$GITHUB_STEP_SUMMARY"
           fi
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: steps.creds.outputs.present == 'true'
+        with:
+          role-to-assume: ${{ steps.creds.outputs.role_arn }}
+          aws-region: ${{ matrix.aws_region }}
+          role-session-name: gha-plan-${{ matrix.slug }}
       - uses: hashicorp/setup-terraform@v3
         if: steps.creds.outputs.present == 'true'
         with:
@@ -114,40 +147,73 @@ jobs:
       - name: terraform plan
         if: steps.creds.outputs.present == 'true'
         run: terraform plan -lock-timeout=5m -out=tfplan
+      - name: Summarise saved plan
+        if: steps.creds.outputs.present == 'true'
+        run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/plan_summary.py" - --allow-destroy --label "${{ matrix.dir }}"
+      # Artifact names cannot contain "/", so each dev root maps matrix.dir to a
+      # slash-free artifact name: tfplan-dev-us-east-1, tfplan-dev-us-west-2.
+      - name: Upload saved plan
+        if: steps.creds.outputs.present == 'true' && startsWith(matrix.dir, 'envs/dev/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ matrix.dir == 'envs/dev/us-east-1' && 'dev-us-east-1' || matrix.dir == 'envs/dev/us-west-2' && 'dev-us-west-2' || matrix.dir }}
+          path: ${{ matrix.dir }}/tfplan
+          retention-days: 1
+          if-no-files-found: error
+          include-hidden-files: true
 
-  # Apply the dev regions automatically from feature/** or fix/** branches (a
-  # push, or a pull request into main) to prove the change works, only after
-  # every plan succeeded. No environment approval. Skipped cleanly without AWS
-  # credentials. The result goes to the job step summary for notifiers.
+  # Apply the dev regions from pull requests into main by applying the exact
+  # saved plan from the plan job, only after every plan succeeded and only when
+  # the saved plan destroys nothing (unless the pull request has the
+  # allow-dev-destroy label). No environment approval. Skipped cleanly without
+  # the dev role ARN. The result goes to the job step summary for notifiers.
   apply_dev:
     name: apply dev (${{ matrix.dir }})
-    if: needs.plan.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/heads/fix/'))))
+    if: github.event_name == 'pull_request' && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     needs: plan
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: terraform-${{ matrix.dir }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
-        dir:
-          - envs/dev/us-east-1
-          - envs/dev/us-west-2
+        include:
+          - dir: envs/dev/us-east-1
+            slug: dev-us-east-1
+            aws_region: us-east-1
+          - dir: envs/dev/us-west-2
+            slug: dev-us-west-2
+            aws_region: us-west-2
     env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+      AWS_DEV_ROLE_ARN: ${{ secrets.AWS_DEV_ROLE_ARN || vars.AWS_DEV_ROLE_ARN }}
+      AWS_PROD_ROLE_ARN: ${{ secrets.AWS_PROD_ROLE_ARN || vars.AWS_PROD_ROLE_ARN }}
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
       - uses: actions/checkout@v4
-      - name: Detect AWS credentials
+      - name: Detect AWS role
         id: creds
         run: |
-          if [ -n "$AWS_ACCESS_KEY_ID" ] && [ -n "$AWS_SECRET_ACCESS_KEY" ]; then
+          ROLE_ARN="$AWS_PROD_ROLE_ARN"
+          if [[ "${{ matrix.dir }}" == envs/dev/* ]]; then ROLE_ARN="$AWS_DEV_ROLE_ARN"; fi
+          if [ -n "$ROLE_ARN" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "role_arn=$ROLE_ARN" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "AWS credentials are not configured; skipping dev apply for ${{ matrix.dir }}."
+            echo "AWS_DEV_ROLE_ARN is not configured; skipping dev apply for ${{ matrix.dir }}."
           fi
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: steps.creds.outputs.present == 'true'
+        with:
+          role-to-assume: ${{ steps.creds.outputs.role_arn }}
+          aws-region: ${{ matrix.aws_region }}
+          role-session-name: gha-apply-dev-${{ matrix.slug }}
       - uses: hashicorp/setup-terraform@v3
         if: steps.creds.outputs.present == 'true'
         with:
@@ -157,26 +223,75 @@ jobs:
         id: init
         if: steps.creds.outputs.present == 'true'
         run: terraform init
-      - name: terraform apply
+      - name: Download saved plan
+        id: download
+        if: steps.creds.outputs.present == 'true' && steps.init.outcome == 'success'
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: tfplan-${{ matrix.dir == 'envs/dev/us-east-1' && 'dev-us-east-1' || matrix.dir == 'envs/dev/us-west-2' && 'dev-us-west-2' || matrix.dir }}
+          path: ${{ matrix.dir }}
+      - name: Destroy guard on saved plan
+        id: guard
+        if: steps.creds.outputs.present == 'true' && steps.init.outcome == 'success'
+        env:
+          ALLOW_DEV_DESTROY: ${{ contains(github.event.pull_request.labels.*.name, 'allow-dev-destroy') }}
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+        run: |
+          if [ "$DOWNLOAD_OUTCOME" != "success" ] || [ ! -f tfplan ]; then
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "reason=skipped: plan not clean (saved tfplan artifact tfplan-${{ matrix.slug }} not found)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          flag=""
+          if [ "$ALLOW_DEV_DESTROY" = "true" ]; then
+            flag="--allow-destroy"
+          fi
+          set +e
+          terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/plan_summary.py" - $flag --label "saved plan ${{ matrix.dir }}" | tee guard.txt
+          code=${PIPESTATUS[1]}
+          set -e
+          if [ "$code" -eq 0 ]; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+            echo "reason=$(grep '^add=' guard.txt | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+          elif [ "$code" -eq 3 ]; then
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "reason=blocked: destroys detected ($(grep '^destroy=' guard.txt)); add the allow-dev-destroy label to permit" >> "$GITHUB_OUTPUT"
+          else
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "reason=skipped: plan not clean (saved plan could not be inspected)" >> "$GITHUB_OUTPUT"
+          fi
+      - name: terraform apply saved plan
         id: apply
-        if: steps.creds.outputs.present == 'true'
-        run: terraform apply -auto-approve -lock-timeout=5m
+        if: steps.creds.outputs.present == 'true' && steps.guard.outputs.allowed == 'true'
+        run: terraform apply -lock-timeout=5m tfplan
       - name: Write apply result to step summary
+        id: summary
         if: always()
         env:
           CREDS: ${{ steps.creds.outputs.present }}
-          APPLY_OUTCOME: ${{ steps.apply.outcome }}
           INIT_OUTCOME: ${{ steps.init.outcome }}
+          GUARD_ALLOWED: ${{ steps.guard.outputs.allowed }}
+          GUARD_REASON: ${{ steps.guard.outputs.reason }}
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
         run: |
+          blocked=false
           if [ "$CREDS" != "true" ]; then
             result="skipped"
-            detail="AWS credentials are not configured"
+            detail="AWS_DEV_ROLE_ARN is not configured"
+          elif [ "$INIT_OUTCOME" != "success" ]; then
+            result="failure"
+            detail="init=$INIT_OUTCOME"
+          elif [ "$GUARD_ALLOWED" != "true" ]; then
+            result="skipped"
+            detail="${GUARD_REASON:-skipped: plan not clean}"
+            blocked=true
           elif [ "$APPLY_OUTCOME" = "success" ]; then
             result="success"
-            detail="terraform apply completed"
+            detail="saved plan applied (${GUARD_REASON})"
           else
             result="failure"
-            detail="init=$INIT_OUTCOME apply=$APPLY_OUTCOME"
+            detail="init=$INIT_OUTCOME apply=$APPLY_OUTCOME (a stale saved plan must be re-planned by re-running the workflow)"
           fi
           {
             echo "### terraform apply dev: ${{ matrix.dir }}"
@@ -187,42 +302,76 @@ jobs:
             echo "- detail: $detail"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "terraform apply dev ${{ matrix.dir }}: $result ($detail)"
+          echo "blocked=$blocked" >> "$GITHUB_OUTPUT"
+      - name: Fail when the destroy guard blocked the apply
+        if: steps.summary.outputs.blocked == 'true'
+        run: |
+          echo "::error::dev apply for ${{ matrix.dir }} was not run: ${{ steps.guard.outputs.reason }}"
+          exit 1
 
-  # Apply the prod regions only after a merge to main, behind a GitHub
-  # environment protection gate (configure required reviewers on each environment).
-  # Dev regions are applied automatically on feature/** and fix/** by apply_dev.
+  # After a merge to main: re-apply the dev roots so dev always matches main
+  # (heals dev if a pull request that applied to dev was closed unmerged), then
+  # apply the prod roots. Dev uses the dev-<region> GitHub environments (no
+  # approval needed); prod uses prod-<region>, where required reviewers make
+  # every prod apply wait for manual approval.
   apply:
     name: apply (${{ matrix.dir }})
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     needs: checks
+    permissions:
+      contents: read
+      id-token: write
     environment: ${{ matrix.environment }}
+    concurrency:
+      group: terraform-${{ matrix.dir }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
         include:
+          - dir: envs/dev/us-east-1
+            slug: dev-us-east-1
+            aws_region: us-east-1
+            environment: dev-us-east-1
+          - dir: envs/dev/us-west-2
+            slug: dev-us-west-2
+            aws_region: us-west-2
+            environment: dev-us-west-2
           - dir: envs/prod/us-east-1
+            slug: prod-us-east-1
+            aws_region: us-east-1
             environment: prod-us-east-1
           - dir: envs/prod/us-west-2
+            slug: prod-us-west-2
+            aws_region: us-west-2
             environment: prod-us-west-2
     env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+      AWS_DEV_ROLE_ARN: ${{ secrets.AWS_DEV_ROLE_ARN || vars.AWS_DEV_ROLE_ARN }}
+      AWS_PROD_ROLE_ARN: ${{ secrets.AWS_PROD_ROLE_ARN || vars.AWS_PROD_ROLE_ARN }}
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
       - uses: actions/checkout@v4
-      - name: Detect AWS credentials
+      - name: Detect AWS role
         id: creds
         run: |
-          if [ -n "$AWS_ACCESS_KEY_ID" ] && [ -n "$AWS_SECRET_ACCESS_KEY" ]; then
+          ROLE_ARN="$AWS_PROD_ROLE_ARN"
+          if [[ "${{ matrix.dir }}" == envs/dev/* ]]; then ROLE_ARN="$AWS_DEV_ROLE_ARN"; fi
+          if [ -n "$ROLE_ARN" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "role_arn=$ROLE_ARN" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "AWS credentials are not configured; skipping apply for ${{ matrix.dir }}."
+            echo "AWS role ARN for ${{ matrix.dir }} is not configured; skipping apply for ${{ matrix.dir }}."
           fi
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: steps.creds.outputs.present == 'true'
+        with:
+          role-to-assume: ${{ steps.creds.outputs.role_arn }}
+          aws-region: ${{ matrix.aws_region }}
+          role-session-name: gha-apply-${{ matrix.slug }}
       - uses: hashicorp/setup-terraform@v3
         if: steps.creds.outputs.present == 'true'
         with:
