@@ -1,0 +1,54 @@
+id: method.saved-plan-dev-apply-guard
+name: Saved-plan dev apply with destroy guard and per-root concurrency
+purpose: Let pull requests prove infrastructure changes in dev without duplicate applies, lock
+  races or unreviewed destroys, by applying exactly the plan that was reviewed and saved, and
+  restore dev to the merged state after every merge to main.
+areas:
+  - infrastructure-as-code
+  - ci-cd
+tags:
+  domain:
+    - terraform
+    - github-actions
+    - environment-as-code
+  structural:
+    - saved-plan-handoff
+    - guard-before-apply
+    - serialize-per-state-unit
+    - reconcile-on-merge
+preconditions:
+  - Each environment-region root has its own remote state (method.per-region-state-by-directory).
+  - Pull requests into main may apply to dev automatically; prod applies only after merge.
+specs:
+  - if: a branch push and its pull request would both trigger an apply
+    then: trigger plan and dev apply only on pull_request into main, and run checks on
+      pull_request into main and push to main
+  - if: several runs may touch the same root state
+    then: set job-level concurrency group terraform-<root dir> with cancel-in-progress false on
+      every state-touching job
+  - if: an apply must match the plan that was checked
+    then: save the plan with -out=tfplan in the plan job, upload it as an artifact named per
+      root, download it in the apply job and run terraform apply <saved plan>
+  - if: an automatic dev apply could destroy or replace resources
+    then: count resource_changes whose actions include delete from terraform show -json, block
+      the apply when the count is above zero unless the pull request carries the opt-in label
+      allow-dev-destroy, and record blocked or skipped in the job step summary
+  - if: a pull request applied to dev and was closed without merging
+    then: re-apply the dev roots on push to main so dev converges back to main
+  - if: CI needs cloud credentials
+    then: use GitHub OIDC with separate dev and prod role ARNs, and skip cleanly when the role
+      ARN for the root is not configured
+invariants:
+  - A dev apply on a pull request applies the saved plan file, never a fresh auto-approved plan.
+  - A saved plan with destroys is not applied to dev unless allow-dev-destroy is set.
+  - At most one state-touching job runs per root at a time.
+  - Prod roots are never applied from a pull request.
+source:
+  project: demo-eac-terraform
+  change: pending
+  date: '2026-12-19'
+  author: GorkInfraBot
+links:
+  derived_from:
+    - method.per-region-state-by-directory
+status: draft

@@ -110,64 +110,172 @@ class CiTests(unittest.TestCase):
 
 
 class DevApplyCiTests(unittest.TestCase):
-    """feature/fix branch pushes and PRs into main plan every root, then apply dev only."""
+    """Hardened CI (phase 1): plan and dev apply run only on pull requests into
+    main; dev apply uses the saved plan behind a destroy guard; pushes to main
+    re-apply dev and prod; AWS access uses GitHub OIDC roles."""
 
     wf = ROOT / ".github" / "workflows" / "terraform.yml"
 
-    def jobs(self):
+    def jobs_doc(self):
         import yaml
         return yaml.safe_load(read(self.wf))
 
-    def test_workflow_runs_on_feature_and_fix_branch_pushes(self):
-        wf = self.jobs()
-        on = wf.get("on", wf.get(True))
-        branches = on["push"]["branches"]
-        for b in ["main", "feature/**", "fix/**"]:
-            self.assertIn(b, branches, f"push trigger lacks {b}")
-        self.assertIn("pull_request", on)
+    def jobs(self):
+        return self.jobs_doc()["jobs"]
 
-    def test_plan_runs_for_every_root_on_branch_pushes_and_prs(self):
-        plan = self.jobs()["jobs"]["plan"]
-        cond = str(plan.get("if", ""))
-        self.assertIn("pull_request", cond)
-        self.assertIn("refs/heads/feature/", cond)
-        self.assertIn("refs/heads/fix/", cond)
-        self.assertEqual(sorted(plan["strategy"]["matrix"]["dir"]), sorted(str(r.relative_to(ROOT)) for r in region_roots()))
+    @staticmethod
+    def step_text(job):
+        return "\n".join(str(s) for s in job["steps"])
+
+    @staticmethod
+    def matrix_dirs(job):
+        m = job["strategy"]["matrix"]
+        if "dir" in m:
+            return sorted(m["dir"])
+        return sorted(x["dir"] for x in m["include"])
+
+    # 1. pull-request-only plan and apply_dev
+    def test_triggers_are_pull_requests_and_pushes_to_main_only(self):
+        wf = self.jobs_doc()
+        on = wf.get("on", wf.get(True))
+        self.assertEqual(sorted(on), ["pull_request", "push"], "workflow must trigger on pull_request and push only")
+        self.assertEqual(on["push"]["branches"], ["main"], "push trigger must be limited to main")
+        self.assertEqual(on["pull_request"]["branches"], ["main"])
+        types = on["pull_request"].get("types", [])
+        self.assertIn("labeled", types, "adding the allow-dev-destroy label must re-run the workflow")
+        text = read(self.wf)
+        self.assertNotIn("feature/**", text)
+        self.assertNotIn("refs/heads/feature/", text)
+        self.assertNotIn("refs/heads/fix/", text)
+
+    def test_plan_and_dev_apply_run_only_on_pull_requests(self):
+        jobs = self.jobs()
+        for name in ("plan", "apply_dev"):
+            cond = str(jobs[name].get("if", ""))
+            self.assertIn("github.event_name == 'pull_request'", cond, f"{name} must run on pull_request")
+            self.assertNotIn("push", cond, f"{name} must not run on push")
+            self.assertNotIn("feature", cond)
+            self.assertNotIn("fix/", cond)
+        self.assertEqual(self.matrix_dirs(jobs["plan"]), sorted(str(r.relative_to(ROOT)) for r in region_roots()))
 
     def test_dev_apply_only_on_dev_roots_after_successful_plan(self):
-        jobs = self.jobs()["jobs"]
-        self.assertIn("apply_dev", jobs, "apply_dev job missing")
-        job = jobs["apply_dev"]
+        job = self.jobs()["apply_dev"]
         needs = job["needs"] if isinstance(job["needs"], list) else [job["needs"]]
         self.assertIn("plan", needs, "dev apply does not depend on the plan job")
-        cond = str(job.get("if", ""))
-        self.assertNotIn("always()", cond, "dev apply must not run when plan failed")
-        self.assertIn("pull_request", cond)
-        self.assertIn("refs/heads/feature/", cond)
-        self.assertIn("refs/heads/fix/", cond)
-        self.assertNotIn("environment", job, "dev apply on branches must not wait for environment approval")
-        dirs = sorted(job["strategy"]["matrix"]["dir"])
-        self.assertEqual(dirs, ["envs/dev/us-east-1", "envs/dev/us-west-2"])
-        steps = job["steps"]
-        text = "\n".join(str(s) for s in steps)
-        self.assertIn("terraform apply", text)
-        self.assertIn("steps.creds.outputs.present == 'true'", text, "dev apply is not skipped without AWS credentials")
+        self.assertIn("needs.plan.result == 'success'", str(job.get("if", "")), "dev apply must not run when plan failed")
+        self.assertNotIn("always()", str(job.get("if", "")))
+        self.assertNotIn("environment", job, "dev apply on pull requests must not wait for environment approval")
+        self.assertEqual(self.matrix_dirs(job), ["envs/dev/us-east-1", "envs/dev/us-west-2"])
+        text = self.step_text(job)
         self.assertIn("GITHUB_STEP_SUMMARY", text, "dev apply does not write a step summary")
 
-    def test_prod_applies_only_on_push_to_main_with_approval(self):
-        jobs = self.jobs()["jobs"]
-        prod = [j for name, j in jobs.items() if name in ("apply", "apply_prod")]
-        self.assertTrue(prod, "main apply job missing")
-        job = prod[0]
-        self.assertEqual(str(job.get("if", "")).strip(), "github.event_name == 'push' && github.ref == 'refs/heads/main'")
-        self.assertIn("environment", job)
-        dirs = sorted(m["dir"] for m in job["strategy"]["matrix"]["include"])
-        self.assertEqual(dirs, ["envs/prod/us-east-1", "envs/prod/us-west-2"], "main apply must cover prod roots only")
+    # 2. per-root concurrency
+    def test_state_touching_jobs_serialize_per_root(self):
+        jobs = self.jobs()
+        for name in ("plan", "apply_dev", "apply"):
+            conc = jobs[name].get("concurrency")
+            self.assertIsInstance(conc, dict, f"{name} has no job-level concurrency")
+            self.assertEqual(conc.get("group"), "terraform-${{ matrix.dir }}", f"{name} concurrency group is not per root")
+            self.assertIs(conc.get("cancel-in-progress"), False, f"{name} must not cancel an in-progress run")
 
-    def test_readme_describes_dev_apply_on_branches(self):
-        text = read(ROOT / "README.md").lower()
-        for phrase in ["feature/**", "fix/**", "apply_dev", "step summary"]:
-            self.assertIn(phrase, text, f"README lacks '{phrase}'")
+    # 3. saved tfplan and destroy guard
+    def test_plan_saves_inspects_and_uploads_tfplan(self):
+        text = self.step_text(self.jobs()["plan"])
+        self.assertIn("terraform plan -lock-timeout=5m -out=tfplan", text)
+        self.assertIn("terraform show -json tfplan", text, "plan does not inspect the saved plan")
+        self.assertIn("actions/upload-artifact@v4", text, "plan does not upload tfplan")
+        up = [s for s in self.jobs()["plan"]["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact")]
+        self.assertEqual(len(up), 1)
+        with_ = up[0]["with"]
+        self.assertIn("matrix.dir", str(with_["name"]), "artifact name must be unique per matrix dir")
+        self.assertEqual(with_.get("retention-days"), 1)
+        self.assertIn("tfplan", str(with_["path"]))
+        self.assertIn("GITHUB_STEP_SUMMARY", text, "plan does not summarise add/change/destroy counts")
+
+    def test_dev_apply_uses_saved_plan_behind_destroy_guard(self):
+        job = self.jobs()["apply_dev"]
+        text = self.step_text(job)
+        self.assertIn("actions/download-artifact@v4", text, "dev apply does not download the saved plan")
+        down = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/download-artifact")]
+        self.assertIn("matrix.dir", str(down[0]["with"]["name"]), "download must pick the artifact of this dev root")
+        self.assertIn("terraform show -json tfplan", text, "dev apply does not inspect the saved plan")
+        self.assertIn("allow-dev-destroy", text, "no explicit destroy opt-in")
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'allow-dev-destroy')", read(self.wf))
+        self.assertRegex(text, r"terraform apply -lock-timeout=5m tfplan", "dev apply must apply the exact saved plan")
+        self.assertNotIn("-auto-approve", text, "dev apply must not run a fresh auto-approved apply")
+        self.assertIn("blocked: destroys detected", text)
+        self.assertIn("skipped: plan not clean", text)
+
+    def test_plan_summary_script_counts_and_guards_destroys(self):
+        import json, subprocess, sys, tempfile
+        script = ROOT / "scripts" / "plan_summary.py"
+        self.assertTrue(script.is_file(), "scripts/plan_summary.py missing")
+
+        def rc(actions):
+            return {"address": "x", "change": {"actions": actions}}
+
+        cases = [
+            ([rc(["create"]), rc(["update"]), rc(["no-op"])], False, 0, (1, 1, 0)),
+            ([rc(["delete"]), rc(["create"])], False, 3, (1, 0, 1)),
+            ([rc(["delete", "create"])], False, 3, (0, 0, 1)),
+            ([rc(["create", "delete"])], False, 3, (0, 0, 1)),
+            ([rc(["delete"])], True, 0, (0, 0, 1)),
+        ]
+        for changes, allow, code, (add, change, destroy) in cases:
+            with tempfile.TemporaryDirectory() as d:
+                f = Path(d) / "plan.json"
+                f.write_text(json.dumps({"resource_changes": changes}))
+                args = [sys.executable, str(script), str(f)] + (["--allow-destroy"] if allow else [])
+                res = subprocess.run(args, capture_output=True, text=True)
+                self.assertEqual(res.returncode, code, res.stdout + res.stderr)
+                self.assertIn(f"add={add}", res.stdout)
+                self.assertIn(f"change={change}", res.stdout)
+                self.assertIn(f"destroy={destroy}", res.stdout)
+
+    # 4. re-apply dev on push to main
+    def test_main_apply_heals_dev_and_gates_prod(self):
+        job = self.jobs()["apply"]
+        self.assertEqual(str(job.get("if", "")).strip(), "github.event_name == 'push' && github.ref == 'refs/heads/main'")
+        include = job["strategy"]["matrix"]["include"]
+        envs = {m["dir"]: m["environment"] for m in include}
+        self.assertEqual(envs, {
+            "envs/dev/us-east-1": "dev-us-east-1",
+            "envs/dev/us-west-2": "dev-us-west-2",
+            "envs/prod/us-east-1": "prod-us-east-1",
+            "envs/prod/us-west-2": "prod-us-west-2",
+        }, "push to main must re-apply both dev roots and both prod roots")
+        self.assertEqual(job.get("environment"), "${{ matrix.environment }}")
+
+    # 5. GitHub OIDC
+    def test_aws_auth_uses_oidc_roles_and_skips_when_unset(self):
+        doc = self.jobs_doc()
+        jobs = doc["jobs"]
+        text = read(self.wf)
+        self.assertNotIn("AWS_ACCESS_KEY_ID", text, "static AWS keys must be replaced by OIDC")
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", text)
+        top = doc.get("permissions", {})
+        for name in ("plan", "apply_dev", "apply"):
+            perms = jobs[name].get("permissions", top)
+            self.assertEqual(perms.get("id-token"), "write", f"{name} lacks id-token: write")
+            self.assertEqual(perms.get("contents"), "read", f"{name} must keep contents: read")
+            steps = jobs[name]["steps"]
+            cfg = [s for s in steps if str(s.get("uses", "")).startswith("aws-actions/configure-aws-credentials@v4")]
+            self.assertEqual(len(cfg), 1, f"{name} does not configure AWS credentials through OIDC")
+            self.assertIn("role-to-assume", cfg[0]["with"])
+            self.assertIn("steps.creds.outputs.present == 'true'", str(cfg[0].get("if", "")), f"{name}: OIDC step not skipped without a role")
+            jtext = self.step_text(jobs[name])
+            self.assertIn("AWS_DEV_ROLE_ARN", jtext, f"{name} does not select the dev role")
+            self.assertIn("AWS_PROD_ROLE_ARN", jtext, f"{name} does not select the prod role")
+            self.assertIn("present=false", jtext, f"{name} does not skip cleanly without a role ARN")
+
+    def test_readme_documents_hardened_ci(self):
+        text = read(ROOT / "README.md")
+        low = text.lower()
+        for phrase in ["apply_dev", "step summary", "aws_dev_role_arn", "aws_prod_role_arn", "oidc",
+                       "allow-dev-destroy", "concurrency", "saved plan", "pull_request", "id-token"]:
+            self.assertIn(phrase, low, f"README lacks '{phrase}'")
+        self.assertNotIn("AWS_ACCESS_KEY_ID", text, "README still documents static AWS keys")
+
 
 if __name__ == "__main__":
     unittest.main()

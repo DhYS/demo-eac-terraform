@@ -151,7 +151,7 @@ reviewed, not applied blindly.
    non-overlapping VPC CIDR in `main.tf`, and the state `key` in `backend.tf`
    to `demo-eac-terraform/prod/eu-west-1/terraform.tfstate`.
 3. Rename the test file under `tests/` and update its expected region, CIDR and role name.
-4. Add the new directory to the `checks`, `plan`, `apply_dev` (dev) and `apply` (prod) matrices in
+4. Add the new directory to the `checks`, `plan`, `apply_dev` (dev) and `apply` (dev and prod) matrices in
    `.github/workflows/terraform.yml`.
 5. Run `make check`, commit on a branch, and open a pull request.
 
@@ -171,44 +171,101 @@ and `terraform test`, then the structure tests. The `*.tftest.hcl` files use
 
 ## CI flow
 
-`.github/workflows/terraform.yml` runs on pull requests into `main` and on pushes
-to `main`, `feature/**` and `fix/**`:
+`.github/workflows/terraform.yml` runs on `pull_request` events into `main` and on
+`push` events to `main`. Pushes to `feature/**` or `fix/**` branches do not trigger it, so a
+pull request runs each job once per commit (before, the branch push and the pull
+request each ran a dev apply):
 
-1. **checks**: a matrix over the three modules and all four region roots runs
-   `fmt -check`, `init -backend=false`, `validate` and `terraform test`.
-2. **repo checks**: structure tests and the commit-message format check.
-3. **plan** (pull requests into `main`, and pushes to `feature/**` or `fix/**`):
-   a matrix over the region roots runs `terraform init` against the remote state
-   and `terraform plan` per region. If the `AWS_ACCESS_KEY_ID` /
-   `AWS_SECRET_ACCESS_KEY` secrets are absent, the plan is skipped with a notice
-   instead of failing.
-4. **apply_dev** (same events as plan): after every plan job succeeded, the two
-   dev roots `envs/dev/us-east-1` and `envs/dev/us-west-2` run `terraform apply`
-   automatically, without an approval gate, so a feature or fix branch proves the
-   change works in dev. The job depends on `plan` (`needs: plan` and
-   `needs.plan.result == 'success'`), so it does not run when any plan failed.
-   Without AWS credentials it is skipped cleanly. Each dev apply writes its
-   result to the job step summary, with lines `root`, `ref`, `result`
-   (`success`, `failure` or `skipped`) and `detail`, so a notifier can read it.
-   Prod roots are never applied from a branch.
-5. **apply** (push to `main` only, after merge): the prod roots
-   `envs/prod/us-east-1` and `envs/prod/us-west-2` run `terraform apply`. Each
-   job uses the GitHub environment `prod-<region>`; add required reviewers to
-   those environments so every prod apply waits for manual approval. Apply is
-   skipped when the AWS secrets are absent. Dev roots are not applied again on
-   `main`, because they were already applied from the branch.
+1. **checks** (pull requests into `main`, pushes to `main`): a matrix over the
+   three modules and all four region roots runs `fmt -check`,
+   `init -backend=false`, `validate` and `terraform test`.
+2. **repo checks** (same events): structure tests and the commit-message format check.
+3. **plan** (pull requests into `main` only): a matrix over the region roots runs
+   `terraform init` against the remote state and
+   `terraform plan -lock-timeout=5m -out=tfplan` per region. The saved plan is
+   inspected with `terraform show -json tfplan` and
+   `scripts/plan_summary.py`, which writes the add, change, destroy and replace
+   counts and the guard result to the job step summary. The saved `tfplan` of
+   each dev root is uploaded as a workflow artifact (`tfplan-dev-us-east-1`,
+   `tfplan-dev-us-west-2`) with `actions/upload-artifact@v4`, kept for 1 day.
+   If the role ARN for that root is not configured, the plan is skipped with a
+   notice instead of failing.
+4. **apply_dev** (pull requests into `main` only): after every plan job
+   succeeded (`needs: plan` and `needs.plan.result == 'success'`), each dev root
+   `envs/dev/us-east-1` and `envs/dev/us-west-2` downloads its saved plan
+   (`actions/download-artifact@v4`) and checks it with the destroy guard below.
+   When the guard passes, it runs `terraform apply -lock-timeout=5m tfplan`,
+   which applies exactly the saved plan instead of computing a fresh one. There
+   is no approval gate, so a pull request proves the change works in dev. Prod
+   roots are never applied from a pull request. Each dev apply writes its result
+   to the job step summary, with lines `root`, `ref`, `result` (`success`,
+   `failure` or `skipped`) and `detail`, so a notifier can read it.
+5. **apply** (push to `main` only, after merge): all four roots are applied:
+   `envs/dev/us-east-1`, `envs/dev/us-west-2`, `envs/prod/us-east-1` and
+   `envs/prod/us-west-2`. Re-applying dev on `main` heals dev back to the merged
+   state, for example when a pull request applied to dev and was then closed
+   without merging, or when a later pull request changed dev. Dev uses the
+   GitHub environments `dev-us-east-1` and `dev-us-west-2`, which need no
+   approval. Prod uses `prod-us-east-1` and `prod-us-west-2`; add required
+   reviewers to those environments so every prod apply waits for manual
+   approval. Apply is skipped when the role ARN for that root is not configured.
 
-A push to a `feature/**` or `fix/**` branch and a pull request opened from it
-both trigger the workflow, so the dev apply can run twice for the same commit.
-Pull requests from forks do not receive secrets, so their plan and dev apply are
-skipped.
+### Saved plan and destroy guard
+
+`scripts/plan_summary.py` reads `terraform show -json tfplan` and counts each
+resource change: `add` (create), `change` (update), `destroy` (any change whose
+actions include `delete`, so a replacement counts as a destroy) and `replace`.
+
+In `apply_dev`, if the saved plan destroys or replaces anything, the dev apply
+is **blocked**: nothing is applied, the step summary records
+`result: skipped` with `detail: blocked: destroys detected (...)`, and the job
+fails so the pull request shows it. To allow an intended destroy or replacement
+(for example a planned refactor), add the label `allow-dev-destroy` to the pull
+request. Adding or removing that label re-runs the workflow. If the saved plan
+artifact is missing or cannot be read, the apply is skipped with
+`skipped: plan not clean`. Review the plan summary of the `plan` job to see
+what would be destroyed.
+
+Terraform refuses to apply a saved plan when the state changed after the plan
+was made (for example another pull request applied to dev in between). In that
+case the dev apply fails with a stale-plan error; re-run the workflow to plan
+again.
+
+### Concurrency per root
+
+The `plan`, `apply_dev` and `apply` jobs set
+`concurrency: { group: terraform-${{ matrix.dir }}, cancel-in-progress: false }`.
+Runs that touch the same root's state therefore queue instead of racing for the
+state lock, and a running apply is never cancelled halfway.
+
+### AWS access with GitHub OIDC
+
+The plan and apply jobs authenticate to AWS with short-lived credentials from
+GitHub OIDC (`aws-actions/configure-aws-credentials@v4`, `role-to-assume`).
+They request `permissions: id-token: write` (plus `contents: read`). No static
+access keys are used.
+
+Configure two IAM roles that trust this repository's GitHub OIDC provider:
+
+| Setting | Used by | Purpose |
+| --- | --- | --- |
+| `AWS_DEV_ROLE_ARN` | `envs/dev/*` roots in `plan`, `apply_dev`, `apply` | dev role, limited to dev resources and dev state keys |
+| `AWS_PROD_ROLE_ARN` | `envs/prod/*` roots in `plan`, `apply` | prod role, limited to prod resources and prod state keys |
+
+Each setting is read from the repository secret of that name, or from the
+repository variable of that name when the secret is not set
+(`secrets.AWS_DEV_ROLE_ARN || vars.AWS_DEV_ROLE_ARN`). A role ARN is not
+sensitive, so a variable is enough. When the role ARN for a root is not
+configured, that root's plan or apply prints a notice and is skipped without
+failing, as before. Limit each role's trust policy to this repository, and for
+the prod role to the `main` branch or the `prod-*` environments, so pull
+requests cannot assume it.
+
+Pull requests from forks do not receive secrets or an OIDC token, so their plan
+and dev apply are skipped.
 
 The plan and apply jobs need the remote state backend, so the placeholder bucket
 and lock table in each `backend.tf` must be replaced before they can succeed.
-
-Prefer short-lived credentials (for example GitHub OIDC with
-`aws-actions/configure-aws-credentials`) over long-lived access keys when you
-wire up real AWS access.
 
 ## Commit messages
 
